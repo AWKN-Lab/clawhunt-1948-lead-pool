@@ -22,8 +22,16 @@ letter releases the claim so the same event can be redelivered.
 member_flag is strictly boolean (M2): a missing or non-boolean flag
 raises ValueError and the event is not processed. Phones are strictly
 validated and digested with HMAC-SHA256 (M4); dead letters keep only
-the event id, the event type and the phone digest, never the raw
-phone or the raw event.
+the event id, the event type, the phone digest, the attempt count
+and a fixed error code, never the raw phone, the raw event or
+exception text (M15).
+
+M13: the record id is chosen by event type, and a member event is
+skipped before any phone digest is computed, so a member event with
+no phone or no HMAC key is skipped without error. M14: a lead the
+CRM already accepted is recovered after the last failure as well as
+on redelivery after a dead letter, so a replay with the same
+idempotency key never creates a duplicate.
 
 On failure the call is retried up to 5 times with exponential backoff;
 after 5 consecutive failures the message goes to the dead-letter queue
@@ -62,9 +70,11 @@ def _try_backfill(store, record_id, lead_id):
         return False
     try:
         store.backfill(record_id, lead_id)
-    except Exception as exc:  # noqa: BLE001 - backfill failure is data
+    except Exception:  # noqa: BLE001 - backfill failure is data
+        # M15: the alert stores the fixed error code only, never the
+        # exception text, so no raw value leaks into the record.
         guard.record_alert(store, "lead_backfill_failed",
-                           "lead_id 回填失败：%s" % exc)
+                           guard.BACKFILL_ERROR_CODE)
         return False
     return True
 
@@ -79,6 +89,42 @@ def _save_crm_lead(store, payload, digest, lead_id):
     return lead
 
 
+def _recover_lead(store, payload, digest, record_id, key, lead_id,
+                  attempts, delays, api):
+    """Save a CRM lead the consumer did not create in this run and
+    finish the event as recovered, without a new create call."""
+    lead = _save_crm_lead(store, payload, digest, lead_id)
+    _try_backfill(store, record_id, lead["id"])
+    store.finish_event(key, "recovered", lead["id"])
+    return {"action": "recovered", "lead_id": lead["id"],
+            "attempts": attempts, "delays": delays,
+            "lead_api_calls": api.calls}
+
+
+def _try_recover(store, finder, payload, digest, record_id, key,
+                 attempts, delays, api, pre_existing_id=None):
+    """Recover a lead the CRM accepted during this run, without a new
+    create.
+
+    Returns a "recovered" result dict when the CRM holds a lead for
+    the digest that was not there before this run, else None. A lead
+    that already existed before the run (pre_existing_id) belongs to
+    an earlier event -- a closed lead, for example -- and must never
+    be mistaken for this run's create (M14). Called after every
+    failed attempt, including the last one, so a response lost on
+    attempt 5 still recovers instead of dead-lettering.
+    """
+    if finder is None:
+        return None
+    crm_lead = finder(digest)
+    if crm_lead is None:
+        return None
+    if crm_lead["lead_id"] == pre_existing_id:
+        return None
+    return _recover_lead(store, payload, digest, record_id, key,
+                         crm_lead["lead_id"], attempts, delays, api)
+
+
 def handle_event(event, api, store, sleep=None):
     """Process one enrollment/application event. Returns a result dict.
 
@@ -91,7 +137,6 @@ def handle_event(event, api, store, sleep=None):
     if event_type not in guard.SUPPORTED_EVENT_TYPES:
         raise ValueError("unsupported event type: %r" % (event_type,))
     member = guard.is_member(event)
-    digest = guard.phone_digest(event.get("phone"))
     key = guard.event_key(event)
     if key is None:
         raise ValueError("event_id is required: enrollment_id or "
@@ -109,9 +154,13 @@ def handle_event(event, api, store, sleep=None):
                     "lead_api_calls": api.calls}
         try:
             if member:
+                # M13: skip before any phone digest is computed, so a
+                # member event with no phone or no HMAC key is
+                # skipped without error and without an HMAC call.
                 store.finish_event(key, "skipped_member", None)
                 return {"action": "skipped_member",
                         "lead_api_calls": api.calls}
+            digest = guard.phone_digest(event.get("phone"))
             existing = guard.find_existing_lead(store, digest)
             if existing is not None:
                 store.add_followup(
@@ -123,30 +172,38 @@ def handle_event(event, api, store, sleep=None):
                         "lead_id": existing["id"],
                         "lead_api_calls": api.calls}
             payload = build_payload(event)
+            # Snapshot what the CRM held before this run. A lead
+            # already there belongs to an earlier event, not to this
+            # run's create.
+            pre_existing = finder(digest) if finder is not None else None
+            if (pre_existing is not None
+                    and store.has_dead_letter(guard.event_id(event),
+                                              event_type)):
+                # M14 redelivery: this event dead-lettered before and
+                # the CRM already holds its lead, so recover it
+                # instead of creating a second one.
+                return _recover_lead(store, payload, digest, record_id,
+                                     key, pre_existing["lead_id"],
+                                     0, [], api)
+            pre_existing_id = (pre_existing["lead_id"]
+                               if pre_existing is not None else None)
             attempts = 0
-            last_error = None
             delays = []
             while attempts < guard.max_retries():
                 attempts += 1
                 try:
                     created = api.create_lead(payload)
-                except LeadApiError as exc:
-                    last_error = exc
+                except LeadApiError:
+                    # M14: recover on every failure, including the
+                    # last attempt, before deciding to retry or
+                    # dead-letter.
+                    recovered = _try_recover(store, finder, payload,
+                                             digest, record_id, key,
+                                             attempts, delays, api,
+                                             pre_existing_id)
+                    if recovered is not None:
+                        return recovered
                     if attempts < guard.max_retries():
-                        if finder is not None:
-                            crm_lead = finder(digest)
-                            if crm_lead is not None:
-                                lead = _save_crm_lead(
-                                    store, payload, digest,
-                                    crm_lead["lead_id"])
-                                _try_backfill(store, record_id, lead["id"])
-                                store.finish_event(key, "recovered",
-                                                   lead["id"])
-                                return {"action": "recovered",
-                                        "lead_id": lead["id"],
-                                        "attempts": attempts,
-                                        "delays": delays,
-                                        "lead_api_calls": api.calls}
                         delay = guard.backoff_seconds(attempts)
                         delays.append(delay)
                         sleep(delay)
@@ -159,7 +216,8 @@ def handle_event(event, api, store, sleep=None):
                         "attempts": attempts, "delays": delays,
                         "lead_api_calls": api.calls}
             guard.record_dead_letter(store, event, attempts,
-                                     str(last_error), digest=digest)
+                                     guard.DEAD_LETTER_ERROR_CODE,
+                                     digest=digest)
             guard.record_alert(store, "lead_sync_dead_letter",
                                "线索接口连续失败 %d 次，消息已进入死信队列"
                                % attempts)

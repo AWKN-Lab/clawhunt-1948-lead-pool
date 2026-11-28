@@ -15,8 +15,11 @@ separators. Any other character is rejected, never silently dropped.
 The digest is HMAC-SHA256; the key comes only from the environment
 variable LEAD_PHONE_HMAC_KEY and is never defaulted or stored.
 Dead letters keep only the event id, the event type, the phone digest,
-the attempt count and the error -- never the raw phone or the raw
-event.
+the attempt count and a fixed error code -- never the raw phone, the
+raw event or exception text.
+M13: the record id is chosen by event type, so an enrollment event
+never backfills an application record and vice versa. M15: dead
+letters and backfill alerts store fixed error codes only.
 """
 from __future__ import annotations
 
@@ -32,6 +35,12 @@ SUPPORTED_EVENT_TYPES = (
     "academy.application.submitted",
 )
 HMAC_KEY_ENV = "LEAD_PHONE_HMAC_KEY"
+# M15: fixed error codes. Dead letters and backfill alerts store one
+# of these codes only -- never exception text or a raw value, so no
+# sensitive string can leak into a record.
+DEAD_LETTER_ERROR_CODE = "lead_create_failed"
+BACKFILL_ERROR_CODE = "backfill_failed"
+DEAD_LETTER_ERROR_CODES = (DEAD_LETTER_ERROR_CODE,)
 _PHONE_RE = re.compile(
     r"^(?:\+86[- ]?)?1[3-9]\d[- ]?\d{4}[- ]?\d{4}$")
 
@@ -93,7 +102,19 @@ def phone_digest(phone):
 
 
 def event_record_id(event):
-    """The enrollment id or the application id, whichever is present."""
+    """The record id for this event's own table, chosen by event type.
+
+    An enrollment event backfills the enrollment record and an
+    application event backfills the application record. The other
+    table's id, even when present on the event, is never used, so a
+    stale id cannot backfill the wrong table (M13). An unknown type
+    falls back to whichever id is present.
+    """
+    event_type = event.get("type")
+    if event_type == "academy.enrollment.created":
+        return event.get("enrollment_id")
+    if event_type == "academy.application.submitted":
+        return event.get("application_id")
     return event.get("enrollment_id") or event.get("application_id")
 
 
@@ -127,16 +148,21 @@ def followup_interaction_type():
     return FOLLOWUP_INTERACTION_TYPE
 
 
-def record_dead_letter(store, event, attempts, error, digest=None):
-    """Store a sanitized dead letter: event id, type and phone digest
-    only. The raw event and the raw phone are never recorded."""
+def record_dead_letter(store, event, attempts, error_code, digest=None):
+    """Store a sanitized dead letter: event id, type, phone digest,
+    attempt count and a fixed error code only. The raw event, the raw
+    phone and exception text are never recorded (M15); a free-text
+    error is rejected so a sensitive value cannot slip in."""
+    if error_code not in DEAD_LETTER_ERROR_CODES:
+        raise ValueError("dead letter error must be a fixed error code, "
+                         "got %r" % (error_code,))
     if digest is None:
         try:
             digest = phone_digest(event.get("phone"))
         except Exception:  # noqa: BLE001 - dead letter must not crash
             digest = None
     return store.add_dead_letter(event_id(event), event.get("type"),
-                                 digest, attempts, error)
+                                 digest, attempts, error_code)
 
 
 def record_alert(store, kind, detail):

@@ -36,8 +36,13 @@ class MockLeadApi:
         return lead
 
     def find_by_digest(self, digest):
-        """Return the CRM-side lead for a digest, or None."""
-        for lead in self.server_leads:
+        """Return the CRM-side lead for a digest, or None.
+
+        The most recent match wins: when an earlier event's lead and
+        a lead this run just created share a digest, recovery must
+        see the new one, not the old one (M14).
+        """
+        for lead in reversed(self.server_leads):
             if lead["phone_digest"] == digest:
                 return dict(lead)
         return None

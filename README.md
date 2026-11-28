@@ -20,14 +20,23 @@ and never loses the lead. Every event carries an idempotency key
 lock serializes concurrent signups with the same digest so only one
 lead is created, and before each retry the consumer asks the CRM for
 the digest, so a lead the CRM already accepted but whose response was
-lost is recovered, never created twice. A dead letter releases the
+lost is recovered, never created twice -- including after the last
+attempt, and a redelivery after a dead letter recovers the same way;
+a lead that predates the run is never mistaken for this run's create.
+A dead letter releases the
 claim so the same event can be redelivered. `member_flag` is strictly
 boolean: a missing or non-boolean flag raises and the event is not
-processed. Phones are strictly validated (mainland 11-digit mobile,
+processed, and a member event is skipped before any phone digest is
+computed, so it needs no phone and no HMAC key. The record id is
+chosen by event type, so an enrollment event backfills only the
+enrollment record and an application event only the application
+record. Phones are strictly validated (mainland 11-digit mobile,
 optional +86, single spaces or dashes) and digested with HMAC-SHA256
 (key only from `LEAD_PHONE_HMAC_KEY`); dead letters keep only the
-event id, the event type and the phone digest, never the raw phone or
-the raw event. On failure the call is retried up to 5 times with
+event id, the event type, the phone digest, the attempt count and a
+fixed error code (`lead_create_failed`), never the raw phone, the raw
+event or exception text; backfill alerts store only the fixed code
+`backfill_failed`. On failure the call is retried up to 5 times with
 exponential backoff (1s, 2s, 4s, 8s); after 5 consecutive failures
 the message goes to the dead-letter queue and one record appears in
 the ops-backend alert list. Only the phone digest is sent to the lead
@@ -44,9 +53,9 @@ Expected output ends with `SELFTEST: PASS`.
 Individual steps:
 
 ```bash
-python3 -m pytest -q tests/            # 67 tests
+python3 -m pytest -q tests/            # 81 tests
 python3 scripts/mutation_check.py      # MUTATION CHECK: PASS 8/8
-python3 scripts/check_deadletter.py    # DEADLETTER CHECK: PASS 7/7
+python3 scripts/check_deadletter.py    # DEADLETTER CHECK: PASS 8/8
 python3 scripts/generate_samples.py   # regenerate data/sample_outputs/
 ```
 
@@ -61,10 +70,11 @@ python3 scripts/generate_samples.py   # regenerate data/sample_outputs/
 - `src/mock_lead_api.py` — mock of `POST /api/internal/leads` with a
   configurable failure count, a call counter and a CRM-side
   `find_by_digest` lookup for lost-response recovery
-- `tests/test_lead_pool.py` — 67 tests, including the 3 AC tests
+- `tests/test_lead_pool.py` — 81 tests, including the 3 AC tests
   (`test_ac1_*`, `test_ac2_*`, `test_ac3_*`), boundary tests and the
   M1–M4 rework tests (`test_m1_*`, `test_m2_*`, `test_m3_*`,
-  `test_m4_*`)
+  `test_m4_*`) plus the M13–M15 rework tests (`test_m13_*`,
+  `test_m14_*`, `test_m15_*`)
 - `tests/conftest.py` — fictional fixtures and a one-call test runner
 - `scripts/mutation_check.py` — mutation self-proof, 8 mutations
 - `scripts/check_deadletter.py` — retry / dead-letter boundary guard
@@ -107,10 +117,11 @@ python3 scripts/generate_samples.py   # regenerate data/sample_outputs/
 - Backfill failures raise one `lead_backfill_failed` ops alert; the
   lead itself is kept. Production must wire that alert to the same
   ops-backend alert list as the dead-letter alert.
-- The dead-letter queue stores only the event id, the event type and
-  the phone digest. Replay fetches the original event from the event
-  source by event id; the raw phone is never written to a dead letter,
-  a log or an alert.
+- The dead-letter queue stores only the event id, the event type,
+  the phone digest, the attempt count and a fixed error code
+  (`lead_create_failed`). Replay fetches the original event from the
+  event source by event id; the raw phone is never written to a dead
+  letter, a log or an alert, and no exception text is either.
 - Backoff sleeps are injectable (`sleep` argument); production passes
   `time.sleep`. The schedule is 1s, 2s, 4s, 8s between the 5 attempts.
 - Only the phone digest is transmitted for matching. The plain number
@@ -120,10 +131,10 @@ python3 scripts/generate_samples.py   # regenerate data/sample_outputs/
 
 ## Test evidence
 
-- pytest: 67 passed (see `evidence/pytest-20261129.log`)
+- pytest: 81 passed (see `evidence/pytest-20261129.log`)
 - mutation self-proof: `MUTATION CHECK: PASS 8/8`
   (see `evidence/mutation-check-20261129.log`)
-- dead-letter guard: `DEADLETTER CHECK: PASS 7/7`
+- dead-letter guard: `DEADLETTER CHECK: PASS 8/8`
   (see `evidence/deadletter-check-20261129.log`)
 - one-command rerun: `SELFTEST: PASS`
   (see `evidence/setup-20261129.log`)

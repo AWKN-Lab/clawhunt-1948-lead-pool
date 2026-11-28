@@ -3,6 +3,9 @@
 #
 # Steps: 1/4 pytest; 2/4 mutation self-proof; 3/4 dead-letter guard
 # check; 4/4 MANIFEST check.
+# The setup output log (evidence/setup-*.log) is deliberately NOT in
+# MANIFEST: it is this script's own output, so listing it would make
+# every repeat run fail the MANIFEST check (M19).
 # Any failing step exits non-zero. venv is created inside the repo
 # (home directory), never under /tmp.
 set -u

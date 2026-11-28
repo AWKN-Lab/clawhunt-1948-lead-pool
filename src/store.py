@@ -10,7 +10,8 @@ claimed before handling and marked processed only on a final outcome
 (created, follow-up, recovered, skipped member); a dead letter
 releases the claim so the same event can be redelivered and retried.
 Dead letters never hold a raw phone or a raw event: only the event
-id, the event type, the phone digest, the attempt count and the error.
+id, the event type, the phone digest, the attempt count and a fixed
+error code (M15).
 """
 from __future__ import annotations
 
@@ -73,6 +74,14 @@ class LeadStore:
                   "error": error}
         self.dead_letters.append(record)
         return record
+
+    def has_dead_letter(self, event_id, event_type):
+        """True when this event already dead-lettered once: a later
+        delivery is a redelivery, and a CRM lead for its digest may
+        already belong to the earlier attempt (M14)."""
+        return any(d["event_id"] == event_id
+                   and d["event_type"] == event_type
+                   for d in self.dead_letters)
 
     def add_alert(self, kind, detail):
         record = {"kind": kind, "detail": detail}

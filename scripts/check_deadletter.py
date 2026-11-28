@@ -71,6 +71,14 @@ def main() -> int:
          and "phone" not in record and "event" not in record
          and "13800000001" not in json.dumps(record, ensure_ascii=False))
 
+    result, api, store, _ = run(make_event(), fail_times=5)
+    record = store.dead_letters[0]
+    case("dead letter error is a fixed code, no exception text",
+         record["error"] == "lead_create_failed"
+         and "mock lead API failure" not in json.dumps(
+             record, ensure_ascii=False)
+         and "13800000001" not in json.dumps(record, ensure_ascii=False))
+
     result, api, store, _ = run(make_event())
     result2, _, _, _ = run(make_event(), store=store, api=api)
     case("duplicate delivery: second ignored, 1 lead, 1 API call",

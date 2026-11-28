@@ -4,5 +4,6 @@
 member signup: 0 lead API calls, no lead: OK
 second signup same digest: 1 lead, 1 follow-up, 1 API call: OK
 dead letter: event id + digest only, no raw phone: OK
+dead letter error is a fixed code, no exception text: OK
 duplicate delivery: second ignored, 1 lead, 1 API call: OK
-DEADLETTER CHECK: PASS 7/7
+DEADLETTER CHECK: PASS 8/8

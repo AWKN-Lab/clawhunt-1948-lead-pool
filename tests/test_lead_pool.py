@@ -521,3 +521,210 @@ def test_m4_dead_letter_has_no_raw_phone():
 def test_m4_illegal_phone_rejected_in_event():
     with pytest.raises(ValueError):
         run(make_event(phone="13800000001x"))
+
+
+# --- M13: record id chosen by event type; member skip before digest ---
+
+def test_m13_event_record_id_chooses_by_event_type():
+    enrollment = make_event(enrollment_id="ENR-0001",
+                            application_id="APP-9999")
+    assert guard.event_record_id(enrollment) == "ENR-0001"
+    application = make_event(type="academy.application.submitted",
+                             enrollment_id="ENR-9999",
+                             application_id="APP-0001")
+    assert guard.event_record_id(application) == "APP-0001"
+
+
+def test_m13_enrollment_backfills_enrollment_id_not_application():
+    result, api, store, _ = run(make_event())
+    event = make_event(enrollment_id="ENR-0002",
+                       application_id="APP-9999")
+    result2, _, _, _ = run(event, store=store, api=api)
+    assert result2["action"] == "followup_added"
+    assert store.backfills["ENR-0002"] == result["lead_id"]
+    assert "APP-9999" not in store.backfills
+
+
+def test_m13_application_backfills_application_id_not_enrollment():
+    result, api, store, _ = run(make_event())
+    event = make_event(type="academy.application.submitted",
+                       enrollment_id="ENR-9999",
+                       application_id="APP-0001")
+    result2, _, _, _ = run(event, store=store, api=api)
+    assert result2["action"] == "followup_added"
+    assert store.backfills["APP-0001"] == result["lead_id"]
+    assert "ENR-9999" not in store.backfills
+
+
+def test_m13_member_event_without_phone_skips_without_digest():
+    result, api, store, _ = run(make_event(member_flag=True, phone=None))
+    assert result["action"] == "skipped_member"
+    assert api.calls == 0
+    assert store.leads == []
+
+
+def test_m13_member_event_without_hmac_key_skips(monkeypatch):
+    monkeypatch.delenv("LEAD_PHONE_HMAC_KEY", raising=False)
+    result, api, store, _ = run(make_event(member_flag=True))
+    assert result["action"] == "skipped_member"
+    assert api.calls == 0
+    assert store.leads == []
+
+
+def test_m13_member_event_never_calls_phone_digest(monkeypatch):
+    def _must_not_run(phone):
+        raise AssertionError("phone digest must not run for member events")
+    monkeypatch.setattr(guard, "phone_digest", _must_not_run)
+    result, api, store, _ = run(make_event(member_flag=True))
+    assert result["action"] == "skipped_member"
+    assert api.calls == 0
+
+
+# --- M14: recovery after the last failure; replay never duplicates ---
+
+class FifthLostResponseApi(MockLeadApi):
+    """Calls 1-4 fail plainly; call 5 is accepted by the CRM but its
+    response is lost."""
+
+    def create_lead(self, payload):
+        self.calls += 1
+        if self.calls < 5:
+            raise LeadApiError("mock lead API failure on call %d"
+                               % self.calls)
+        if self.calls == 5:
+            self._seq += 1
+            lead = {"lead_id": "L-%04d" % self._seq}
+            self.created.append(dict(payload))
+            self.server_leads.append(
+                {"lead_id": lead["lead_id"],
+                 "phone_digest": payload["phone_digest"]})
+            raise LeadApiError("response lost after CRM success")
+        self._seq += 1
+        lead = {"lead_id": "L-%04d" % self._seq}
+        self.created.append(dict(payload))
+        self.server_leads.append({"lead_id": lead["lead_id"],
+                                  "phone_digest": payload["phone_digest"]})
+        return lead
+
+
+def test_m14_fifth_attempt_response_lost_recovers():
+    api = FifthLostResponseApi()
+    store = LeadStore()
+    result, _, _, _ = run(make_event(), store=store, api=api)
+    assert result["action"] == "recovered"
+    assert result["lead_id"] == "L-0001"
+    assert result["attempts"] == 5
+    assert api.calls == 5
+    assert len(store.leads) == 1
+    assert store.backfills["ENR-0001"] == "L-0001"
+    assert store.dead_letters == []
+    assert store.alerts == []
+
+
+class BlindFindApi(MockLeadApi):
+    """find_by_digest never sees the CRM lead: the consumer cannot
+    recover during the first run, so the event dead-letters even
+    though the CRM already holds the lead."""
+
+    def find_by_digest(self, digest):
+        return None
+
+
+def test_m14_dead_letter_replay_same_key_recovers_without_duplicate():
+    event = make_event()
+    api1 = BlindFindApi(fail_times=5)
+    api1.server_leads.append(
+        {"lead_id": "L-9001",
+         "phone_digest": guard.phone_digest("13800000001")})
+    result, _, store, _ = run(event, store=LeadStore(), api=api1)
+    assert result["action"] == "dead_letter"
+    assert len(store.leads) == 0
+    assert len(store.dead_letters) == 1
+    api2 = MockLeadApi()
+    api2.server_leads = list(api1.server_leads)
+    result2, _, _, _ = run(event, store=store, api=api2)
+    assert result2["action"] == "recovered"
+    assert result2["lead_id"] == "L-9001"
+    assert api2.calls == 0
+    assert len(store.leads) == 1
+    assert len(store.dead_letters) == 1
+    result3, _, _, _ = run(event, store=store, api=api2)
+    assert result3["action"] == "duplicate_ignored"
+    assert api2.calls == 0
+    assert len(store.leads) == 1
+
+
+def test_m14_replay_after_recovery_is_duplicate():
+    api = FifthLostResponseApi()
+    store = LeadStore()
+    result, _, _, _ = run(make_event(), store=store, api=api)
+    assert result["action"] == "recovered"
+    result2, _, _, _ = run(make_event(), store=store, api=api)
+    assert result2["action"] == "duplicate_ignored"
+    assert result2["lead_id"] == result["lead_id"]
+    assert api.calls == 5
+    assert len(store.leads) == 1
+
+
+def test_m14_closed_lead_all_failures_dead_letter_no_false_recovery():
+    result, api, store, _ = run(make_event())
+    assert result["action"] == "created"
+    store.leads[0]["status"] = "closed"
+    api.fail_times = 6  # calls 2-6 fail: 5 failures on this run
+    result2, _, _, _ = run(make_event(enrollment_id="ENR-0002"),
+                           store=store, api=api)
+    assert result2["action"] == "dead_letter"
+    assert len(store.leads) == 1
+    assert store.leads[0]["status"] == "closed"
+    assert len(store.dead_letters) == 1
+
+
+def test_m14_closed_lead_fifth_attempt_lost_recovers_new_lead():
+    result, api, store, _ = run(make_event())
+    assert result["action"] == "created"
+    store.leads[0]["status"] = "closed"
+    api2 = FifthLostResponseApi()
+    api2.server_leads = api.server_leads
+    api2._seq = api._seq
+    result2, _, _, _ = run(make_event(enrollment_id="ENR-0002"),
+                           store=store, api=api2)
+    assert result2["action"] == "recovered"
+    assert result2["lead_id"] == "L-0002"
+    assert result2["lead_id"] != result["lead_id"]
+    assert api2.calls == 5
+    assert len(store.leads) == 2
+    assert store.backfills["ENR-0002"] == "L-0002"
+    assert store.dead_letters == []
+
+
+# --- M15: dead letters and backfill alerts store fixed codes only ---
+
+def test_m15_dead_letter_stores_fixed_error_code_only():
+    _, _, store, _ = run(make_event(), fail_times=5)
+    record = store.dead_letters[0]
+    assert record["error"] == "lead_create_failed"
+    dumped = json.dumps(store.dead_letters, ensure_ascii=False)
+    assert "mock lead API failure" not in dumped
+    assert "13800000001" not in dumped
+    assert "phone" not in record
+    assert "event" not in record
+
+
+def test_m15_backfill_alert_stores_fixed_code_only():
+    store = FailingBackfillStore()
+    result, _, _, _ = run(make_event(), store=store)
+    assert result["action"] == "created"
+    alerts = [a for a in store.alerts
+              if a["kind"] == "lead_backfill_failed"]
+    assert len(alerts) == 1
+    assert alerts[0]["detail"] == "backfill_failed"
+    dumped = json.dumps(store.alerts, ensure_ascii=False)
+    assert "backfill store unavailable" not in dumped
+
+
+def test_m15_free_text_error_code_rejected():
+    store = LeadStore()
+    with pytest.raises(ValueError):
+        guard.record_dead_letter(store, make_event(), 5,
+                                 "mock lead API failure on call 5")
+    assert store.dead_letters == []

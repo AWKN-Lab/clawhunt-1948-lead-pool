@@ -17,7 +17,7 @@
       "event_type": "academy.enrollment.created",
       "phone_digest": "4b49bf9883cada9560dc7026bb94f13664e3045a8c3508344f8f4fe4b4e984f3",
       "attempts": 5,
-      "error": "mock lead API failure on call 5"
+      "error": "lead_create_failed"
     }
   ],
   "alerts": [
