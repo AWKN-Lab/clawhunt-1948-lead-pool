@@ -1,0 +1,42 @@
+{
+  "result": {
+    "action": "dead_letter",
+    "attempts": 5,
+    "delays": [
+      1,
+      2,
+      4,
+      8
+    ],
+    "lead_api_calls": 5
+  },
+  "api_calls": 5,
+  "dead_letters": [
+    {
+      "event": {
+        "application_id": null,
+        "category": "公开课",
+        "course_name": "智能制造公开课",
+        "course_no": "ACAD-101",
+        "enrollment_id": "ENR-0004",
+        "member_flag": false,
+        "phone": "15000000003",
+        "scenario": "api_fails_five_times",
+        "term_id": "T-2026-11",
+        "track_tags": [
+          "智能制造"
+        ],
+        "type": "academy.enrollment.created"
+      },
+      "attempts": 5,
+      "error": "mock lead API failure on call 5"
+    }
+  ],
+  "alerts": [
+    {
+      "kind": "lead_sync_dead_letter",
+      "detail": "线索接口连续失败 5 次，消息已进入死信队列"
+    }
+  ],
+  "leads": []
+}

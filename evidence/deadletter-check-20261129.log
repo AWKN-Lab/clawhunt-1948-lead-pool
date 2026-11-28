@@ -1,0 +1,6 @@
+0 failures: created on attempt 1, no dead letter: OK
+4 failures: created on attempt 5, no dead letter, no alert: OK
+5 failures: dead letter, 5 attempts, 1 alert, no lead: OK
+member signup: 0 lead API calls, no lead: OK
+second signup same digest: 1 lead, 1 follow-up, 1 API call: OK
+DEADLETTER CHECK: PASS 5/5

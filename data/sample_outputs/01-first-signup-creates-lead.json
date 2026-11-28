@@ -1,0 +1,29 @@
+{
+  "result": {
+    "action": "created",
+    "lead_id": "L-0001",
+    "attempts": 1,
+    "delays": [],
+    "lead_api_calls": 1
+  },
+  "api_calls": 1,
+  "leads": [
+    {
+      "id": "L-0001",
+      "phone_digest": "b1c4769e3ad14f68ea1a96b73bbe5a83d90792f044828c5daf9d908b0738b177",
+      "status": "open",
+      "source": "academy",
+      "source_detail": {
+        "course_no": "ACAD-101",
+        "term_id": "T-2026-11",
+        "category": "公开课"
+      },
+      "industry_direction": "智能制造",
+      "demand": "参加学院课程：智能制造公开课"
+    }
+  ],
+  "followups": [],
+  "backfills": {
+    "ENR-0001": "L-0001"
+  }
+}

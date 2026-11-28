@@ -1,0 +1,9 @@
+M1: CAUGHT (guard disabled -> bad behaviour; guard on -> correct)
+M2: CAUGHT (guard disabled -> bad behaviour; guard on -> correct)
+M3: CAUGHT (guard disabled -> bad behaviour; guard on -> correct)
+M4: CAUGHT (guard disabled -> bad behaviour; guard on -> correct)
+M5: CAUGHT (guard disabled -> bad behaviour; guard on -> correct)
+M6: CAUGHT (guard disabled -> bad behaviour; guard on -> correct)
+M7: CAUGHT (guard disabled -> bad behaviour; guard on -> correct)
+M8: CAUGHT (guard disabled -> bad behaviour; guard on -> correct)
+MUTATION CHECK: PASS 8/8
