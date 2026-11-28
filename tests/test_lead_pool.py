@@ -5,12 +5,18 @@ criteria. All data is fictional; no real personal or company data.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
+import os
+import threading
+
 import pytest
 
 from conftest import load_fixtures, make_event, run
 from src import guard
 from src.lead_pool import build_payload, handle_event
-from src.mock_lead_api import MockLeadApi
+from src.mock_lead_api import LeadApiError, MockLeadApi
 from src.store import LeadStore
 
 
@@ -150,11 +156,16 @@ def test_ac3_six_failures_still_only_five_attempts():
     assert len(store.dead_letters) == 1
 
 
-def test_ac3_dead_letter_keeps_original_event():
+def test_ac3_dead_letter_keeps_event_id_and_digest_only():
     _, _, store, _ = run(make_event(), fail_times=5)
-    kept = store.dead_letters[0]["event"]
-    assert kept["enrollment_id"] == "ENR-0001"
-    assert kept["course_no"] == "ACAD-101"
+    kept = store.dead_letters[0]
+    assert kept["event_id"] == "ENR-0001"
+    assert kept["event_type"] == "academy.enrollment.created"
+    assert kept["attempts"] == 5
+    assert kept["phone_digest"] == guard.phone_digest("13800000001")
+    assert "event" not in kept
+    assert "phone" not in kept
+    assert "13800000001" not in json.dumps(kept, ensure_ascii=False)
 
 
 # --- Retry and backoff boundaries ---
@@ -276,3 +287,237 @@ def test_fixture_second_signup_matches_first_digest():
     assert (guard.phone_digest(by_id["ENR-0001"]["phone"])
             == guard.phone_digest(by_id["ENR-0002"]["phone"]))
     assert by_id["ENR-0003"]["member_flag"] is True
+
+
+# --- M1: existing-lead branch also backfills lead_id ---
+
+def test_m1_existing_enrollment_backfills_lead_id():
+    result, api, store, _ = run(make_event())
+    result2, _, _, _ = run(make_event(enrollment_id="ENR-0002"),
+                           store=store, api=api)
+    assert result2["action"] == "followup_added"
+    assert store.backfills["ENR-0001"] == result["lead_id"]
+    assert store.backfills["ENR-0002"] == result["lead_id"]
+
+
+def test_m1_existing_application_backfills_lead_id():
+    result, api, store, _ = run(make_event())
+    event = make_event(type="academy.application.submitted",
+                       application_id="APP-0001")
+    event.pop("enrollment_id")
+    result2, _, _, _ = run(event, store=store, api=api)
+    assert result2["action"] == "followup_added"
+    assert result2["lead_id"] == result["lead_id"]
+    assert store.backfills["APP-0001"] == result["lead_id"]
+
+
+class FailingBackfillStore(LeadStore):
+    def backfill(self, record_id, lead_id):
+        raise RuntimeError("backfill store unavailable")
+
+
+def test_m1_backfill_failure_records_alert_and_keeps_lead():
+    store = FailingBackfillStore()
+    result, api, _, _ = run(make_event(), store=store)
+    assert result["action"] == "created"
+    assert len(store.leads) == 1
+    assert store.backfills == {}
+    assert any(a["kind"] == "lead_backfill_failed" for a in store.alerts)
+    result2, _, _, _ = run(make_event(enrollment_id="ENR-0002"),
+                           store=store, api=api)
+    assert result2["action"] == "followup_added"
+    assert len(store.leads) == 1
+    assert len(store.followups) == 1
+    assert sum(1 for a in store.alerts
+               if a["kind"] == "lead_backfill_failed") == 2
+
+
+# --- M2: member_flag must be strictly boolean ---
+
+@pytest.mark.parametrize("bad_flag", ["true", "false", 1, 0, None])
+def test_m2_non_boolean_member_flag_rejected(bad_flag):
+    with pytest.raises(ValueError):
+        run(make_event(member_flag=bad_flag))
+
+
+def test_m2_missing_member_flag_rejected():
+    event = make_event()
+    event.pop("member_flag")
+    with pytest.raises(ValueError):
+        run(event)
+
+
+def test_m2_missing_member_flag_rejected_without_api_call():
+    event = make_event()
+    event.pop("member_flag")
+    api = MockLeadApi()
+    store = LeadStore()
+    with pytest.raises(ValueError):
+        handle_event(event, api, store)
+    assert api.calls == 0
+    assert store.leads == []
+
+
+# --- M3: event idempotency ---
+
+def test_m3_duplicate_event_id_ignored():
+    result, api, store, _ = run(make_event())
+    assert result["action"] == "created"
+    result2, _, _, _ = run(make_event(), store=store, api=api)
+    assert result2["action"] == "duplicate_ignored"
+    assert result2["lead_id"] == result["lead_id"]
+    assert result2["prior_action"] == "created"
+    assert len(store.leads) == 1
+    assert len(store.followups) == 0
+    assert api.calls == 1
+
+
+def test_m3_duplicate_application_event_ignored():
+    event = make_event(type="academy.application.submitted",
+                       application_id="APP-0001")
+    event.pop("enrollment_id")
+    result, api, store, _ = run(event)
+    result2, _, _, _ = run(event, store=store, api=api)
+    assert result2["action"] == "duplicate_ignored"
+    assert len(store.leads) == 1
+    assert api.calls == 1
+
+
+def test_m3_concurrent_same_digest_creates_one_lead():
+    store = LeadStore()
+    api = MockLeadApi()
+    results = []
+    barrier = threading.Barrier(2)
+
+    def worker(enrollment_id):
+        barrier.wait()
+        result, _, _, _ = run(make_event(enrollment_id=enrollment_id),
+                              store=store, api=api)
+        results.append(result)
+
+    threads = [threading.Thread(target=worker, args=(eid,))
+               for eid in ("ENR-0001", "ENR-0002")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(store.leads) == 1
+    assert len(store.followups) == 1
+    assert api.calls == 1
+    assert {r["action"] for r in results} == {"created", "followup_added"}
+    assert store.backfills["ENR-0001"] == store.leads[0]["id"]
+    assert store.backfills["ENR-0002"] == store.leads[0]["id"]
+
+
+class LostResponseApi(MockLeadApi):
+    """CRM accepts the lead but the response is lost: the first call
+    records the lead server-side and then raises."""
+
+    def create_lead(self, payload):
+        if self.calls == 0:
+            self.calls += 1
+            self._seq += 1
+            lead = {"lead_id": "L-%04d" % self._seq}
+            self.created.append(dict(payload))
+            self.server_leads.append(
+                {"lead_id": lead["lead_id"],
+                 "phone_digest": payload["phone_digest"]})
+            raise LeadApiError("response lost after CRM success")
+        return super().create_lead(payload)
+
+
+def test_m3_crm_success_lost_response_no_duplicate():
+    api = LostResponseApi()
+    store = LeadStore()
+    result, _, _, _ = run(make_event(), store=store, api=api)
+    assert result["action"] == "recovered"
+    assert result["lead_id"] == "L-0001"
+    assert api.calls == 1
+    assert len(store.leads) == 1
+    assert store.backfills["ENR-0001"] == "L-0001"
+    assert store.dead_letters == []
+
+
+def test_m3_redelivery_after_dead_letter_retries():
+    event = make_event()
+    result, _, store, _ = run(event, fail_times=5)
+    assert result["action"] == "dead_letter"
+    result2, api2, _, _ = run(event, store=store,
+                              api=MockLeadApi(fail_times=0))
+    assert result2["action"] == "created"
+    assert len(store.leads) == 1
+    assert len(store.dead_letters) == 1
+
+
+# --- M4: strict phone format, HMAC digest, private dead letter ---
+
+@pytest.mark.parametrize("bad_phone", [
+    "1380000000a",
+    "13800000001x",
+    "138-0000-000a",
+    "+44 13800000001",
+    "138 0000 000",
+    "138--0000-0001",
+    "138 0000  0001",
+    "23800000001",
+    "138000000011",
+    "138.0000.0001",
+    13800000001,
+    "",
+])
+def test_m4_illegal_phone_format_rejected(bad_phone):
+    with pytest.raises(ValueError):
+        guard.phone_digest(bad_phone)
+
+
+def test_m4_plus86_prefix_accepted():
+    assert (guard.phone_digest("+86 13800000001")
+            == guard.phone_digest("13800000001"))
+    assert (guard.phone_digest("+86-138-0000-0001")
+            == guard.phone_digest("13800000001"))
+    assert (guard.phone_digest("+8613800000001")
+            == guard.phone_digest("13800000001"))
+
+
+def test_m4_spaces_and_dashes_accepted():
+    assert (guard.phone_digest("138 0000 0001")
+            == guard.phone_digest("138-0000-0001")
+            == guard.phone_digest("13800000001"))
+
+
+def test_m4_hmac_key_missing_raises(monkeypatch):
+    monkeypatch.delenv("LEAD_PHONE_HMAC_KEY", raising=False)
+    with pytest.raises(RuntimeError):
+        guard.phone_digest("13800000001")
+    with pytest.raises(RuntimeError):
+        run(make_event())
+
+
+def test_m4_hmac_digest_matches_key(monkeypatch):
+    monkeypatch.setenv("LEAD_PHONE_HMAC_KEY", "k-1")
+    expected = hmac.new(b"k-1", b"13800000001",
+                        hashlib.sha256).hexdigest()
+    assert guard.phone_digest("13800000001") == expected
+    assert (guard.phone_digest("13800000001")
+            != hashlib.sha256(b"13800000001").hexdigest())
+
+
+def test_m4_different_keys_different_digests(monkeypatch):
+    monkeypatch.setenv("LEAD_PHONE_HMAC_KEY", "k-1")
+    first = guard.phone_digest("13800000001")
+    monkeypatch.setenv("LEAD_PHONE_HMAC_KEY", "k-2")
+    assert guard.phone_digest("13800000001") != first
+
+
+def test_m4_dead_letter_has_no_raw_phone():
+    _, _, store, _ = run(make_event(), fail_times=5)
+    record = store.dead_letters[0]
+    assert "phone" not in record
+    assert "event" not in record
+    assert "13800000001" not in json.dumps(record, ensure_ascii=False)
+    assert record["phone_digest"] == guard.phone_digest("13800000001")
+
+
+def test_m4_illegal_phone_rejected_in_event():
+    with pytest.raises(ValueError):
+        run(make_event(phone="13800000001x"))

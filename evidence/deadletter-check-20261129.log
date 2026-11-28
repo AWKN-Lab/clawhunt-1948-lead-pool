@@ -3,4 +3,6 @@
 5 failures: dead letter, 5 attempts, 1 alert, no lead: OK
 member signup: 0 lead API calls, no lead: OK
 second signup same digest: 1 lead, 1 follow-up, 1 API call: OK
-DEADLETTER CHECK: PASS 5/5
+dead letter: event id + digest only, no raw phone: OK
+duplicate delivery: second ignored, 1 lead, 1 API call: OK
+DEADLETTER CHECK: PASS 7/7

@@ -6,7 +6,15 @@ the 138/139/150/151 ranges reserved here for test data only.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+
+# Tests and sample scripts run with a test-only HMAC key. Production
+# never defaults: guard.phone_digest raises when the variable is
+# absent, and this default only applies where conftest is imported.
+os.environ.setdefault(
+    "LEAD_PHONE_HMAC_KEY",
+    "test-only-hmac-key-1948-do-not-use-in-production")
 
 from src.lead_pool import handle_event
 from src.mock_lead_api import MockLeadApi

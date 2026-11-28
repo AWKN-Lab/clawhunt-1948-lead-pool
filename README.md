@@ -12,7 +12,22 @@ track tags; the demand field reads `参加学院课程：{course_name}`.
 A second signup with the same phone digest never creates a second
 lead: it only appends one follow-up record (interaction type 活动).
 On success the enrollment or application record is backfilled with
-`lead_id`. On failure the call is retried up to 5 times with
+`lead_id`, including the existing-lead branch: a second signup that
+only adds a follow-up also backfills the new record's `lead_id`. A
+backfill failure is recorded as one `lead_backfill_failed` ops alert
+and never loses the lead. Every event carries an idempotency key
+(event type plus event id): a repeated delivery is ignored, one store
+lock serializes concurrent signups with the same digest so only one
+lead is created, and before each retry the consumer asks the CRM for
+the digest, so a lead the CRM already accepted but whose response was
+lost is recovered, never created twice. A dead letter releases the
+claim so the same event can be redelivered. `member_flag` is strictly
+boolean: a missing or non-boolean flag raises and the event is not
+processed. Phones are strictly validated (mainland 11-digit mobile,
+optional +86, single spaces or dashes) and digested with HMAC-SHA256
+(key only from `LEAD_PHONE_HMAC_KEY`); dead letters keep only the
+event id, the event type and the phone digest, never the raw phone or
+the raw event. On failure the call is retried up to 5 times with
 exponential backoff (1s, 2s, 4s, 8s); after 5 consecutive failures
 the message goes to the dead-letter queue and one record appears in
 the ops-backend alert list. Only the phone digest is sent to the lead
@@ -29,22 +44,27 @@ Expected output ends with `SELFTEST: PASS`.
 Individual steps:
 
 ```bash
-python3 -m pytest -q tests/            # 33 tests
+python3 -m pytest -q tests/            # 67 tests
 python3 scripts/mutation_check.py      # MUTATION CHECK: PASS 8/8
-python3 scripts/check_deadletter.py    # DEADLETTER CHECK: PASS 5/5
+python3 scripts/check_deadletter.py    # DEADLETTER CHECK: PASS 7/7
 python3 scripts/generate_samples.py   # regenerate data/sample_outputs/
 ```
 
 ## Layout
 
 - `src/lead_pool.py` — consumer: event handling, payload, retry, backfill
-- `src/guard.py` — load-bearing guards (member check, dedup, retry cap,
-  backoff, dead-letter, alert, phone validation)
-- `src/store.py` — in-memory lead / follow-up / dead-letter / alert store
+- `src/guard.py` — load-bearing guards (strict boolean member check,
+  dedup, retry cap, backoff, dead-letter, alert, strict phone
+  validation, HMAC-SHA256 digest, event idempotency key)
+- `src/store.py` — in-memory lead / follow-up / dead-letter / alert
+  store, plus the idempotency claim table and the store lock
 - `src/mock_lead_api.py` — mock of `POST /api/internal/leads` with a
-  configurable failure count and a call counter
-- `tests/test_lead_pool.py` — 33 tests, including the 3 AC tests
-  (`test_ac1_*`, `test_ac2_*`, `test_ac3_*`) and boundary tests
+  configurable failure count, a call counter and a CRM-side
+  `find_by_digest` lookup for lost-response recovery
+- `tests/test_lead_pool.py` — 67 tests, including the 3 AC tests
+  (`test_ac1_*`, `test_ac2_*`, `test_ac3_*`), boundary tests and the
+  M1–M4 rework tests (`test_m1_*`, `test_m2_*`, `test_m3_*`,
+  `test_m4_*`)
 - `tests/conftest.py` — fictional fixtures and a one-call test runner
 - `scripts/mutation_check.py` — mutation self-proof, 8 mutations
 - `scripts/check_deadletter.py` — retry / dead-letter boundary guard
@@ -67,8 +87,30 @@ python3 scripts/generate_samples.py   # regenerate data/sample_outputs/
 - The dead-letter queue and the ops-backend alert list are the real
   ones in production; this sample records both in memory so the
   behaviour is observable in tests.
-- Member determination stays on `member_flag` from the event. If the
-  membership source changes, change `guard.is_member` only.
+- Member determination stays on `member_flag` from the event, and the
+  flag must be a real boolean. If the membership source changes,
+  change `guard.is_member` only.
+- The phone digest is HMAC-SHA256 with the key read only from the
+  `LEAD_PHONE_HMAC_KEY` environment variable. Production must supply
+  the key from its secrets manager (never committed, never in code,
+  rotated on the secrets manager's schedule); a missing key fails
+  loudly at digest time instead of silently falling back to a bare
+  hash. The sample and tests use a test-only key set in
+  `tests/conftest.py`.
+- Idempotency keys are event type plus event id; production must keep
+  the processed-event table durable (not in memory) with a retention
+  window agreed with the core team, and must keep the CRM-side
+  `find_by_digest` lookup so a lost response is recovered. Recovery
+  here covers a response lost inside one handling; a crash between a
+  CRM success and the local save across restarts needs a CRM lookup
+  keyed by event id, not only by digest.
+- Backfill failures raise one `lead_backfill_failed` ops alert; the
+  lead itself is kept. Production must wire that alert to the same
+  ops-backend alert list as the dead-letter alert.
+- The dead-letter queue stores only the event id, the event type and
+  the phone digest. Replay fetches the original event from the event
+  source by event id; the raw phone is never written to a dead letter,
+  a log or an alert.
 - Backoff sleeps are injectable (`sleep` argument); production passes
   `time.sleep`. The schedule is 1s, 2s, 4s, 8s between the 5 attempts.
 - Only the phone digest is transmitted for matching. The plain number
@@ -78,10 +120,10 @@ python3 scripts/generate_samples.py   # regenerate data/sample_outputs/
 
 ## Test evidence
 
-- pytest: 33 passed (see `evidence/pytest-20261129.log`)
+- pytest: 67 passed (see `evidence/pytest-20261129.log`)
 - mutation self-proof: `MUTATION CHECK: PASS 8/8`
   (see `evidence/mutation-check-20261129.log`)
-- dead-letter guard: `DEADLETTER CHECK: PASS 5/5`
+- dead-letter guard: `DEADLETTER CHECK: PASS 7/7`
   (see `evidence/deadletter-check-20261129.log`)
 - one-command rerun: `SELFTEST: PASS`
   (see `evidence/setup-20261129.log`)

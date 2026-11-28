@@ -5,13 +5,16 @@ Verifies the retry / dead-letter boundary against fictional fixtures:
 created on attempt 5, no dead letter, no alert; exactly 5 failures ->
 dead letter with 5 attempts, one ops alert, no lead; member signup ->
 0 lead API calls; second signup with the same digest -> one follow-up,
-still one lead.
+still one lead; dead letter keeps only the event id, the event type
+and the phone digest, never the raw phone; the same event delivered
+twice -> the second delivery is ignored as a duplicate.
 
 Run: python3 scripts/check_deadletter.py
 Exit 0 only if all cases behave as expected.
 """
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -20,6 +23,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
 from conftest import make_event, run  # noqa: E402
+from src import guard  # noqa: E402
 
 
 def main() -> int:
@@ -57,6 +61,22 @@ def main() -> int:
          result["action"] == "followup_added" and len(store.leads) == 1
          and len(store.followups) == 1
          and store.followups[0]["interaction_type"] == "活动"
+         and api.calls == 1)
+
+    result, api, store, _ = run(make_event(), fail_times=5)
+    record = store.dead_letters[0]
+    case("dead letter: event id + digest only, no raw phone",
+         record["event_id"] == "ENR-0001"
+         and record["phone_digest"] == guard.phone_digest("13800000001")
+         and "phone" not in record and "event" not in record
+         and "13800000001" not in json.dumps(record, ensure_ascii=False))
+
+    result, api, store, _ = run(make_event())
+    result2, _, _, _ = run(make_event(), store=store, api=api)
+    case("duplicate delivery: second ignored, 1 lead, 1 API call",
+         result["action"] == "created"
+         and result2["action"] == "duplicate_ignored"
+         and len(store.leads) == 1 and len(store.followups) == 0
          and api.calls == 1)
 
     passed = sum(1 for ok in results if ok)

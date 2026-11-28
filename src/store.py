@@ -3,17 +3,30 @@
 Only fictional test data. A lead is keyed by phone digest; an open lead
 blocks creation of a second lead for the same digest. Follow-up records,
 dead letters and ops alerts live here so tests can inspect them.
+
+Idempotency (M3): processed_events maps an event key to its outcome,
+in_progress_events holds keys currently being handled. A key is
+claimed before handling and marked processed only on a final outcome
+(created, follow-up, recovered, skipped member); a dead letter
+releases the claim so the same event can be redelivered and retried.
+Dead letters never hold a raw phone or a raw event: only the event
+id, the event type, the phone digest, the attempt count and the error.
 """
 from __future__ import annotations
+
+import threading
 
 
 class LeadStore:
     def __init__(self):
         self.leads = []          # dicts: id, phone_digest, status, source, ...
         self.followups = []      # dicts: lead_id, interaction_type, note
-        self.dead_letters = []   # dicts: event, attempts, error
+        self.dead_letters = []   # dicts: event_id, event_type, phone_digest, attempts, error
         self.alerts = []         # dicts: kind, detail
         self.backfills = {}      # enrollment_id / application_id -> lead_id
+        self.processed_events = {}  # event key -> {"action": ..., "lead_id": ...}
+        self.in_progress_events = set()  # event keys currently handled
+        self.lock = threading.Lock()
         self._seq = 0
 
     def next_lead_id(self):
@@ -36,8 +49,28 @@ class LeadStore:
         self.followups.append(record)
         return record
 
-    def add_dead_letter(self, event, attempts, error):
-        record = {"event": dict(event), "attempts": attempts, "error": error}
+    def claim_event(self, key):
+        """Claim an event key. Returns "new", or "duplicate" when the
+        key was already processed or is currently being handled."""
+        if key in self.processed_events or key in self.in_progress_events:
+            return "duplicate"
+        self.in_progress_events.add(key)
+        return "new"
+
+    def finish_event(self, key, action, lead_id):
+        self.in_progress_events.discard(key)
+        self.processed_events[key] = {"action": action, "lead_id": lead_id}
+
+    def release_event(self, key):
+        """Release a claim without marking it processed, so the same
+        event can be redelivered (used after a dead letter)."""
+        self.in_progress_events.discard(key)
+
+    def add_dead_letter(self, event_id, event_type, phone_digest,
+                        attempts, error):
+        record = {"event_id": event_id, "event_type": event_type,
+                  "phone_digest": phone_digest, "attempts": attempts,
+                  "error": error}
         self.dead_letters.append(record)
         return record
 
