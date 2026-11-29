@@ -23,7 +23,11 @@ the digest, so a lead the CRM already accepted but whose response was
 lost is recovered, never created twice -- including after the last
 attempt, and a redelivery after a dead letter recovers the same way;
 a lead that predates the run is never mistaken for this run's create.
-A dead letter releases the
+The create payload carries the event idempotency key and the CRM
+records it on the lead, so recovery only ever trusts a lead created
+by the event being handled: a historical closed lead for the same
+digest is never revived as the current event's outcome. A dead letter
+releases the
 claim so the same event can be redelivered. `member_flag` is strictly
 boolean: a missing or non-boolean flag raises and the event is not
 processed, and a member event is skipped before any phone digest is
@@ -53,8 +57,8 @@ Expected output ends with `SELFTEST: PASS`.
 Individual steps:
 
 ```bash
-python3 -m pytest -q tests/            # 81 tests
-python3 scripts/mutation_check.py      # MUTATION CHECK: PASS 8/8
+python3 -m pytest -q tests/            # 84 tests
+python3 scripts/mutation_check.py      # MUTATION CHECK: PASS 9/9
 python3 scripts/check_deadletter.py    # DEADLETTER CHECK: PASS 8/8
 python3 scripts/generate_samples.py   # regenerate data/sample_outputs/
 ```
@@ -70,13 +74,13 @@ python3 scripts/generate_samples.py   # regenerate data/sample_outputs/
 - `src/mock_lead_api.py` — mock of `POST /api/internal/leads` with a
   configurable failure count, a call counter and a CRM-side
   `find_by_digest` lookup for lost-response recovery
-- `tests/test_lead_pool.py` — 81 tests, including the 3 AC tests
+- `tests/test_lead_pool.py` — 84 tests, including the 3 AC tests
   (`test_ac1_*`, `test_ac2_*`, `test_ac3_*`), boundary tests and the
   M1–M4 rework tests (`test_m1_*`, `test_m2_*`, `test_m3_*`,
   `test_m4_*`) plus the M13–M15 rework tests (`test_m13_*`,
-  `test_m14_*`, `test_m15_*`)
+  `test_m14_*`, `test_m15_*`) and the M20 rework tests (`test_m20_*`)
 - `tests/conftest.py` — fictional fixtures and a one-call test runner
-- `scripts/mutation_check.py` — mutation self-proof, 8 mutations
+- `scripts/mutation_check.py` — mutation self-proof, 9 mutations
 - `scripts/check_deadletter.py` — retry / dead-letter boundary guard
 - `scripts/generate_samples.py` — regenerates `data/sample_outputs/`
 - `data/fixtures.json` — 6 fictional enrollments/applications
@@ -110,7 +114,8 @@ python3 scripts/generate_samples.py   # regenerate data/sample_outputs/
 - Idempotency keys are event type plus event id; production must keep
   the processed-event table durable (not in memory) with a retention
   window agreed with the core team, and must keep the CRM-side
-  `find_by_digest` lookup so a lost response is recovered. Recovery
+  `find_by_digest` lookup, bound to the event idempotency key, so a
+  lost response is recovered and a historical lead is never revived. Recovery
   here covers a response lost inside one handling; a crash between a
   CRM success and the local save across restarts needs a CRM lookup
   keyed by event id, not only by digest.
@@ -131,8 +136,8 @@ python3 scripts/generate_samples.py   # regenerate data/sample_outputs/
 
 ## Test evidence
 
-- pytest: 81 passed (see `evidence/pytest-20261129.log`)
-- mutation self-proof: `MUTATION CHECK: PASS 8/8`
+- pytest: 84 passed (see `evidence/pytest-20261129.log`)
+- mutation self-proof: `MUTATION CHECK: PASS 9/9`
   (see `evidence/mutation-check-20261129.log`)
 - dead-letter guard: `DEADLETTER CHECK: PASS 8/8`
   (see `evidence/deadletter-check-20261129.log`)

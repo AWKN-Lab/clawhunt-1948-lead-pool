@@ -24,9 +24,12 @@ M7: backoff removed (always 0) -> retries wait 0s; real code must
     wait [1, 2, 4, 8].
 M8: follow-up type changed -> follow-up record carries the wrong
     interaction type; real code must record interaction type "活动".
+M9: event-key check removed -> a dead-letter replay recovers a
+    historical closed lead created by another event; real code must
+    refuse it and create the current event's own lead instead.
 
 Run: python3 scripts/mutation_check.py
-Exit 0 only if all 8 mutations are caught.
+Exit 0 only if all 9 mutations are caught.
 """
 from __future__ import annotations
 
@@ -223,6 +226,57 @@ def main() -> int:
         return store.followups[0]["interaction_type"] == "活动"
 
     run_check("M8", "followup_interaction_type", _wrong_type, m8_bad, m8_good)
+
+    # M9: event-key check removed -> a dead-letter replay recovers a
+    # historical closed lead created by another event. The bad/good
+    # pair both use a digest-only CRM lookup (no key filtering), so
+    # the run isolates the consumer-side key check: with the check
+    # disabled the replay revives the historical lead; with it on,
+    # the replay refuses the foreign lead and creates the current
+    # event's own lead instead.
+    from src.mock_lead_api import MockLeadApi
+
+    class UnboundDigestApi(MockLeadApi):
+        def find_by_digest(self, digest, event_key=None):
+            for lead in reversed(self.server_leads):
+                if lead["phone_digest"] == digest:
+                    return dict(lead)
+            return None
+
+    def m9_scenario():
+        from src.store import LeadStore
+        store = LeadStore()
+        api = UnboundDigestApi()
+        result, _, _, _ = run(make_event(enrollment_id="ENR-0001"),
+                              store=store, api=api)
+        history_id = result["lead_id"]
+        store.leads[0]["status"] = "closed"
+        api.fail_times = 6  # calls 2-6 fail: 5 failures on this run
+        result2, _, _, _ = run(make_event(enrollment_id="ENR-0002"),
+                               store=store, api=api)
+        api2 = UnboundDigestApi()
+        api2.server_leads = list(api.server_leads)
+        api2._seq = api._seq
+        result3, _, _, _ = run(make_event(enrollment_id="ENR-0002"),
+                               store=store, api=api2)
+        return history_id, result2, result3, store
+
+    def m9_bad():
+        _, result2, result3, _ = m9_scenario()
+        return (result2["action"] == "dead_letter"
+                and result3["action"] == "recovered"
+                and result3["lead_id"] == "L-0001")
+
+    def m9_good():
+        history_id, result2, result3, store = m9_scenario()
+        return (result2["action"] == "dead_letter"
+                and result3["action"] == "created"
+                and result3["lead_id"] != history_id
+                and len(store.leads) == 2
+                and store.leads[0]["status"] == "closed")
+
+    run_check("M9", "lead_belongs_to_event_key",
+              lambda lead, key: True, m9_bad, m9_good)
 
     print("MUTATION CHECK: %s %d/%d" % ("PASS" if caught == total else "FAIL",
                                          caught, total))

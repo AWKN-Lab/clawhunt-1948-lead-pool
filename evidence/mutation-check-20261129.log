@@ -6,4 +6,5 @@ M5: CAUGHT (guard disabled -> bad behaviour; guard on -> correct)
 M6: CAUGHT (guard disabled -> bad behaviour; guard on -> correct)
 M7: CAUGHT (guard disabled -> bad behaviour; guard on -> correct)
 M8: CAUGHT (guard disabled -> bad behaviour; guard on -> correct)
-MUTATION CHECK: PASS 8/8
+M9: CAUGHT (guard disabled -> bad behaviour; guard on -> correct)
+MUTATION CHECK: PASS 9/9

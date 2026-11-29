@@ -31,7 +31,12 @@ skipped before any phone digest is computed, so a member event with
 no phone or no HMAC key is skipped without error. M14: a lead the
 CRM already accepted is recovered after the last failure as well as
 on redelivery after a dead letter, so a replay with the same
-idempotency key never creates a duplicate.
+idempotency key never creates a duplicate. M20: the CRM create and
+both recovery queries are bound to the event idempotency key -- the
+payload carries the key, the CRM records it on the lead, and a lead
+is recovered only when its recorded key equals the event being
+handled, so a historical closed lead is never revived as the current
+event's outcome.
 
 On failure the call is retried up to 5 times with exponential backoff;
 after 5 consecutive failures the message goes to the dead-letter queue
@@ -57,6 +62,9 @@ def build_payload(event):
         "industry_direction": (event.get("track_tags") or [""])[0],
         "demand": "参加学院课程：%s" % event.get("course_name", ""),
         "phone_digest": guard.phone_digest(event.get("phone")),
+        # M20: the event idempotency key travels with the create, so
+        # the CRM records which event created the lead.
+        "event_key": guard.event_key(event),
     }
 
 
@@ -101,23 +109,43 @@ def _recover_lead(store, payload, digest, record_id, key, lead_id,
             "lead_api_calls": api.calls}
 
 
+def _find_crm_lead(finder, digest, key):
+    """Query the CRM for a digest, bound to this event's key.
+
+    A finder that accepts the key filters on it; a legacy finder
+    that takes only the digest still works, and the caller verifies
+    the returned lead's event key before trusting it (M20).
+    """
+    if finder is None:
+        return None
+    try:
+        return finder(digest, key)
+    except TypeError:
+        return finder(digest)
+
+
 def _try_recover(store, finder, payload, digest, record_id, key,
                  attempts, delays, api, pre_existing_id=None):
     """Recover a lead the CRM accepted during this run, without a new
     create.
 
     Returns a "recovered" result dict when the CRM holds a lead for
-    the digest that was not there before this run, else None. A lead
-    that already existed before the run (pre_existing_id) belongs to
-    an earlier event -- a closed lead, for example -- and must never
-    be mistaken for this run's create (M14). Called after every
-    failed attempt, including the last one, so a response lost on
-    attempt 5 still recovers instead of dead-lettering.
+    the digest that was created by this event's key and was not
+    there before this run, else None. A lead that already existed
+    before the run (pre_existing_id) belongs to an earlier event --
+    a closed lead, for example -- and must never be mistaken for
+    this run's create (M14); a lead whose recorded key is not this
+    event's key is refused as well, even when the lookup itself did
+    not filter on the key (M20). Called after every failed attempt,
+    including the last one, so a response lost on attempt 5 still
+    recovers instead of dead-lettering.
     """
     if finder is None:
         return None
-    crm_lead = finder(digest)
+    crm_lead = _find_crm_lead(finder, digest, key)
     if crm_lead is None:
+        return None
+    if not guard.lead_belongs_to_event_key(crm_lead, key):
         return None
     if crm_lead["lead_id"] == pre_existing_id:
         return None
@@ -172,16 +200,21 @@ def handle_event(event, api, store, sleep=None):
                         "lead_id": existing["id"],
                         "lead_api_calls": api.calls}
             payload = build_payload(event)
-            # Snapshot what the CRM held before this run. A lead
-            # already there belongs to an earlier event, not to this
-            # run's create.
-            pre_existing = finder(digest) if finder is not None else None
+            # Snapshot what the CRM held before this run, bound to
+            # this event's key. A lead already there that was created
+            # by another event belongs to that earlier event, not to
+            # this run's create.
+            pre_existing = (_find_crm_lead(finder, digest, key)
+                            if finder is not None else None)
             if (pre_existing is not None
+                    and guard.lead_belongs_to_event_key(pre_existing, key)
                     and store.has_dead_letter(guard.event_id(event),
                                               event_type)):
-                # M14 redelivery: this event dead-lettered before and
-                # the CRM already holds its lead, so recover it
-                # instead of creating a second one.
+                # M14 redelivery, M20 key binding: this event
+                # dead-lettered before and the CRM already holds a
+                # lead created by this event's own key, so recover it
+                # instead of creating a second one. A historical
+                # lead with another key is never recovered here.
                 return _recover_lead(store, payload, digest, record_id,
                                      key, pre_existing["lead_id"],
                                      0, [], api)

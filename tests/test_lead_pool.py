@@ -421,7 +421,8 @@ class LostResponseApi(MockLeadApi):
             self.created.append(dict(payload))
             self.server_leads.append(
                 {"lead_id": lead["lead_id"],
-                 "phone_digest": payload["phone_digest"]})
+                 "phone_digest": payload["phone_digest"],
+                 "event_key": payload.get("event_key")})
             raise LeadApiError("response lost after CRM success")
         return super().create_lead(payload)
 
@@ -597,13 +598,15 @@ class FifthLostResponseApi(MockLeadApi):
             self.created.append(dict(payload))
             self.server_leads.append(
                 {"lead_id": lead["lead_id"],
-                 "phone_digest": payload["phone_digest"]})
+                 "phone_digest": payload["phone_digest"],
+                 "event_key": payload.get("event_key")})
             raise LeadApiError("response lost after CRM success")
         self._seq += 1
         lead = {"lead_id": "L-%04d" % self._seq}
         self.created.append(dict(payload))
         self.server_leads.append({"lead_id": lead["lead_id"],
-                                  "phone_digest": payload["phone_digest"]})
+                                  "phone_digest": payload["phone_digest"],
+                                  "event_key": payload.get("event_key")})
         return lead
 
 
@@ -626,7 +629,7 @@ class BlindFindApi(MockLeadApi):
     recover during the first run, so the event dead-letters even
     though the CRM already holds the lead."""
 
-    def find_by_digest(self, digest):
+    def find_by_digest(self, digest, event_key=None):
         return None
 
 
@@ -635,7 +638,8 @@ def test_m14_dead_letter_replay_same_key_recovers_without_duplicate():
     api1 = BlindFindApi(fail_times=5)
     api1.server_leads.append(
         {"lead_id": "L-9001",
-         "phone_digest": guard.phone_digest("13800000001")})
+         "phone_digest": guard.phone_digest("13800000001"),
+         "event_key": guard.event_key(event)})
     result, _, store, _ = run(event, store=LeadStore(), api=api1)
     assert result["action"] == "dead_letter"
     assert len(store.leads) == 0
@@ -728,3 +732,88 @@ def test_m15_free_text_error_code_rejected():
         guard.record_dead_letter(store, make_event(), 5,
                                  "mock lead API failure on call 5")
     assert store.dead_letters == []
+
+
+# --- M20: CRM create/recovery bound to the event idempotency key ---
+
+def test_m20_replay_does_not_revive_historical_closed_lead():
+    # History: another event created a lead for this phone, then
+    # closed it. The current event must never revive that lead.
+    result, api, store, _ = run(make_event(enrollment_id="ENR-0001"))
+    assert result["action"] == "created"
+    history_id = result["lead_id"]
+    store.leads[0]["status"] = "closed"
+    # Current event, same phone, fails 5 times -> dead letter.
+    api.fail_times = 6  # calls 2-6 fail: 5 failures on this run
+    result2, _, _, _ = run(make_event(enrollment_id="ENR-0002"),
+                           store=store, api=api)
+    assert result2["action"] == "dead_letter"
+    assert len(store.dead_letters) == 1
+    # Dead-letter replay: a fresh create, never a revival.
+    api2 = MockLeadApi()
+    api2.server_leads = list(api.server_leads)
+    api2._seq = api._seq
+    result3, _, _, _ = run(make_event(enrollment_id="ENR-0002"),
+                           store=store, api=api2)
+    assert result3["action"] == "created"
+    assert result3["lead_id"] != history_id
+    assert len(store.leads) == 2
+    assert store.leads[0]["id"] == history_id
+    assert store.leads[0]["status"] == "closed"
+    assert store.backfills["ENR-0002"] == result3["lead_id"]
+    assert store.followups == []
+    assert len(store.dead_letters) == 1
+    assert api2.calls == 1
+
+
+def test_m20_replay_with_foreign_key_lead_creates_new_lead():
+    # Only a historical lead exists server-side, created by another
+    # event's key. The current event dead-letters, then its replay
+    # must create its own lead instead of recovering the foreign one.
+    event = make_event(enrollment_id="ENR-0002")
+    api1 = BlindFindApi(fail_times=5)
+    api1.server_leads.append(
+        {"lead_id": "L-9001",
+         "phone_digest": guard.phone_digest("13800000001"),
+         "event_key": "academy.enrollment.created:ENR-0000"})
+    store = LeadStore()
+    result, _, _, _ = run(event, store=store, api=api1)
+    assert result["action"] == "dead_letter"
+    assert len(store.leads) == 0
+    assert len(store.dead_letters) == 1
+    api2 = MockLeadApi()
+    api2.server_leads = list(api1.server_leads)
+    result2, _, _, _ = run(event, store=store, api=api2)
+    assert result2["action"] == "created"
+    assert result2["lead_id"] != "L-9001"
+    assert len(store.leads) == 1
+    assert store.leads[0]["id"] == result2["lead_id"]
+    assert store.backfills["ENR-0002"] == result2["lead_id"]
+    assert store.followups == []
+    assert len(store.dead_letters) == 1
+    assert api2.calls == 1
+
+
+def test_m20_replay_recovers_own_key_lead():
+    # Positive case: a lead created by this event's own key is still
+    # recovered on dead-letter replay, with no new create call.
+    event = make_event()
+    api1 = BlindFindApi(fail_times=5)
+    api1.server_leads.append(
+        {"lead_id": "L-9001",
+         "phone_digest": guard.phone_digest("13800000001"),
+         "event_key": guard.event_key(event)})
+    store = LeadStore()
+    result, _, _, _ = run(event, store=store, api=api1)
+    assert result["action"] == "dead_letter"
+    api2 = MockLeadApi()
+    api2.server_leads = list(api1.server_leads)
+    result2, _, _, _ = run(event, store=store, api=api2)
+    assert result2["action"] == "recovered"
+    assert result2["lead_id"] == "L-9001"
+    assert api2.calls == 0
+    assert len(store.leads) == 1
+    assert store.backfills["ENR-0001"] == "L-9001"
+    assert len(store.dead_letters) == 1
+    result3, _, _, _ = run(event, store=store, api=api2)
+    assert result3["action"] == "duplicate_ignored"

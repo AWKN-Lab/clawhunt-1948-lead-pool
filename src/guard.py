@@ -20,6 +20,10 @@ raw event or exception text.
 M13: the record id is chosen by event type, so an enrollment event
 never backfills an application record and vice versa. M15: dead
 letters and backfill alerts store fixed error codes only.
+M20: a CRM lead belongs to exactly one event idempotency key; recovery
+only ever trusts a lead whose recorded key equals the event being
+handled, so a historical closed lead can never be revived as the
+current event's outcome. A lead with no recorded key is refused.
 """
 from __future__ import annotations
 
@@ -129,6 +133,16 @@ def event_key(event):
     if not eid:
         return None
     return "%s:%s" % (event.get("type"), eid)
+
+
+def lead_belongs_to_event_key(lead, key):
+    """True only when this CRM lead was created by this event's key.
+
+    A lead created by another event -- a historical closed lead, for
+    example -- must never be recovered as this event's outcome (M20).
+    A lead with no recorded key is refused: fail closed.
+    """
+    return bool(lead) and lead.get("event_key") == key
 
 
 def find_existing_lead(store, digest):
