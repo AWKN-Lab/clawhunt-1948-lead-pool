@@ -736,7 +736,7 @@ def test_m15_free_text_error_code_rejected():
 
 # --- M20: CRM create/recovery bound to the event idempotency key ---
 
-def test_m20_replay_does_not_revive_historical_closed_lead():
+def test_m20_replay_ignores_historical_closed_lead():
     # History: another event created a lead for this phone, then
     # closed it. The current event must never revive that lead.
     result, api, store, _ = run(make_event(enrollment_id="ENR-0001"))
@@ -766,7 +766,7 @@ def test_m20_replay_does_not_revive_historical_closed_lead():
     assert api2.calls == 1
 
 
-def test_m20_replay_with_foreign_key_lead_creates_new_lead():
+def test_m20_replay_foreign_key_creates_new_lead():
     # Only a historical lead exists server-side, created by another
     # event's key. The current event dead-letters, then its replay
     # must create its own lead instead of recovering the foreign one.
